@@ -7,7 +7,10 @@ import (
 	"crypto/sha256"
 	"encoding/csv"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"io"
+	"os"
 	"strconv"
 	"strings"
 	"testing"
@@ -554,7 +557,8 @@ func TestGlobalModelPackageExportImportRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	var model bytes.Buffer
-	info, err := mgr.ExportGlobalModel(ctx, &model, "roundtrip-v1")
+	blocked := junkfilter.ModelFeatureBlocklist{modelFeature("not-present-in-test-model"): {}}
+	info, err := mgr.ExportGlobalModel(ctx, &model, "roundtrip-v1", blocked)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -581,7 +585,108 @@ func TestGlobalModelPackageExportImportRoundTrip(t *testing.T) {
 	}
 }
 
-func TestBundledGlobalModelWhenPresent(t *testing.T) {
+func TestReadModelFeatureBlocklist(t *testing.T) {
+	want := modelFeature("release-blocked-identifier")
+	blocked, err := junkfilter.ReadModelFeatureBlocklist(strings.NewReader("# local release audit\n\n" + want + "\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := blocked[want]; !ok || len(blocked) != 1 {
+		t.Fatalf("parsed blocklist = %#v, want only %q", blocked, want)
+	}
+	for _, input := range []string{"", "not-a-feature\n"} {
+		if _, err := junkfilter.ReadModelFeatureBlocklist(strings.NewReader(input)); err == nil {
+			t.Fatalf("ReadModelFeatureBlocklist(%q) succeeded", input)
+		}
+	}
+}
+
+func TestGlobalModelExportRejectsBlockedFeature(t *testing.T) {
+	ctx := context.Background()
+	pool := openJunkPool(t, ctx)
+	defer pool.Close()
+
+	blocked := modelFeature("release-blocked-identifier")
+	if _, err := pool.Exec(ctx,
+		`INSERT INTO junk_global_totals (singleton,hams,spams) VALUES (true,1,1)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx,
+		`INSERT INTO junk_global_words (word,ham,spam) VALUES ($1,1,0)`, blocked); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr := junkfilter.NewManager(pool, junkfilter.DefaultParams)
+	var output bytes.Buffer
+	_, err := mgr.ExportGlobalModel(ctx, &output, "blocked-v1", junkfilter.ModelFeatureBlocklist{blocked: {}})
+	if err == nil || !strings.Contains(err.Error(), "blocked release feature "+blocked) {
+		t.Fatalf("ExportGlobalModel error = %v, want blocked release feature %s", err, blocked)
+	}
+	if output.Len() != 0 {
+		t.Fatalf("failed ExportGlobalModel wrote %d bytes, want 0", output.Len())
+	}
+	if _, err := mgr.ExportGlobalModel(ctx, &output, "missing-blocklist-v1", nil); err == nil {
+		t.Fatal("ExportGlobalModel without a blocklist succeeded")
+	}
+}
+
+func TestBundledGlobalModel(t *testing.T) {
+	const (
+		wantVersion = "2026-08-28-v13"
+		wantHams    = int64(832)
+		wantSpams   = int64(1480)
+		wantWords   = int64(49943)
+		wantSHA256  = "5b046c62e365d087911391d496c6a5fcf5b11a69817ebf43ba8848ba9fc4e750"
+	)
+
+	model, err := os.ReadFile("models/shared-junk-v1.csv.gz")
+	if err != nil {
+		t.Fatalf("read bundled model package: %v", err)
+	}
+	gotSHA256 := fmt.Sprintf("%x", sha256.Sum256(model))
+	if gotSHA256 != wantSHA256 {
+		t.Fatalf("bundled model SHA-256 = %s, want %s", gotSHA256, wantSHA256)
+	}
+	zr, err := gzip.NewReader(bytes.NewReader(model))
+	if err != nil {
+		t.Fatalf("open bundled model package: %v", err)
+	}
+	reader := csv.NewReader(zr)
+	reader.FieldsPerRecord = -1
+	header, err := reader.Read()
+	if err != nil {
+		t.Fatalf("read bundled model header: %v", err)
+	}
+	wantHeader := []string{"octo-junk-model", "1", wantVersion,
+		strconv.FormatInt(wantHams, 10), strconv.FormatInt(wantSpams, 10), strconv.FormatInt(wantWords, 10)}
+	if fmt.Sprint(header) != fmt.Sprint(wantHeader) {
+		t.Fatalf("bundled model header = %q, want %q", header, wantHeader)
+	}
+	seen := make(map[string]struct{}, wantWords)
+	for row := int64(1); ; row++ {
+		record, readErr := reader.Read()
+		if errors.Is(readErr, io.EOF) {
+			if row-1 != wantWords {
+				t.Fatalf("bundled model rows = %d, want %d", row-1, wantWords)
+			}
+			break
+		}
+		if readErr != nil || len(record) != 3 {
+			t.Fatalf("read bundled model row %d: record=%q err=%v", row, record, readErr)
+		}
+		decoded, decodeErr := hex.DecodeString(record[0])
+		if decodeErr != nil || len(decoded) != sha256.Size || record[0] != strings.ToLower(record[0]) {
+			t.Fatalf("invalid bundled model feature at row %d", row)
+		}
+		if _, exists := seen[record[0]]; exists {
+			t.Fatalf("duplicate bundled model feature at row %d", row)
+		}
+		seen[record[0]] = struct{}{}
+	}
+	if err := zr.Close(); err != nil {
+		t.Fatalf("close bundled model package: %v", err)
+	}
+
 	ctx := context.Background()
 	pool := openJunkPool(t, ctx)
 	defer pool.Close()
@@ -591,19 +696,14 @@ func TestBundledGlobalModelWhenPresent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.Version == "" {
-		t.Skip("private release model is not present in this source checkout")
+	wantInfo := junkfilter.ModelInfo{
+		Version: wantVersion,
+		Hams:    wantHams,
+		Spams:   wantSpams,
+		Words:   wantWords,
 	}
-	if !imported || info.Hams < 200 || info.Spams < 200 || info.Words == 0 {
-		t.Fatalf("bundled model import = %v, %#v", imported, info)
-	}
-	var readable int
-	if err := pool.QueryRow(ctx,
-		`SELECT count(*) FROM junk_global_words WHERE word !~ '^[0-9a-f]{64}$'`).Scan(&readable); err != nil {
-		t.Fatal(err)
-	}
-	if readable != 0 {
-		t.Fatalf("bundled model contains %d readable feature identifiers", readable)
+	if !imported || info != wantInfo {
+		t.Fatalf("bundled model import = %v, %#v; want true, %#v", imported, info, wantInfo)
 	}
 	second, _, err := mgr.BootstrapDefaultModel(ctx)
 	if err != nil {
@@ -611,5 +711,38 @@ func TestBundledGlobalModelWhenPresent(t *testing.T) {
 	}
 	if second {
 		t.Fatal("bundled model imported twice")
+	}
+
+	for _, test := range []struct {
+		name     string
+		message  []byte
+		wantJunk bool
+	}{
+		{name: "normal mail", message: hamMsg(9001)},
+		{
+			name: "junk mail",
+			message: []byte("From: Notice <notice1@example.com>\r\n" +
+				"To: Recipient <recipient1@example.com>\r\n" +
+				"Subject: 宣称癌症消失的神奇疗法\r\n" +
+				"Message-ID: <synthetic-zh-spam-1@example.com>\r\n" +
+				"MIME-Version: 1.0\r\n" +
+				"Content-Type: text/plain; charset=utf-8\r\n" +
+				"Content-Transfer-Encoding: 8bit\r\n\r\n" +
+				"未经证实的广告宣称使用所谓秘方后癌症消失，并诱导立即付款购买。\r\n"),
+			wantJunk: true,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			result, err := mgr.ClassifyDetailed(ctx, 1, test.message)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !result.Significant {
+				t.Fatalf("bundled model classification = %#v, want significant result", result)
+			}
+			if result.Junk != test.wantJunk {
+				t.Fatalf("bundled model classification = %#v, want Junk=%v", result, test.wantJunk)
+			}
+		})
 	}
 }

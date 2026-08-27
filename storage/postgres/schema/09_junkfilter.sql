@@ -28,8 +28,9 @@ CREATE TABLE IF NOT EXISTS junk_totals (
 -- used as a prior for every recipient account. Keeping it in separate tables
 -- makes the cross-tenant boundary explicit and prevents account_id=0 or another
 -- magic account from becoming an accidental capability.
--- word is a SHA-256 feature identifier for the global model. This lets the
--- release package carry aggregate counters without readable message tokens.
+-- word is a deterministic SHA-256 feature identifier for global-model lookup.
+-- Hashing is not a confidentiality boundary; publishable models require a
+-- separate source-vocabulary and identifier audit.
 CREATE TABLE IF NOT EXISTS junk_global_words (
     word text PRIMARY KEY,
     ham  bigint NOT NULL DEFAULT 0,

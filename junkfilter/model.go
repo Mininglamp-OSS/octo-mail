@@ -1,6 +1,7 @@
 package junkfilter
 
 import (
+	"bufio"
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
@@ -24,11 +25,11 @@ const (
 	defaultModelPath = "models/shared-junk-v1.csv.gz"
 )
 
-// modelFiles contains the private release input when the model package is
-// present in the build context. Source checkouts carry only models/README.md;
-// the aggregate model itself is deliberately not committed to the public repo.
+// modelFiles contains the reviewed default shared model distributed with the
+// server. Feature hashes are deterministic identifiers, not a confidentiality
+// boundary; release-time vocabulary screening is required before replacement.
 //
-//go:embed models
+//go:embed models/shared-junk-v1.csv.gz
 var modelFiles embed.FS
 
 // ModelInfo describes a portable shared Bayesian model package.
@@ -37,6 +38,36 @@ type ModelInfo struct {
 	Hams    int64
 	Spams   int64
 	Words   int64
+}
+
+// ModelFeatureBlocklist contains deterministic feature identifiers that must
+// not be included in a release model. The source vocabulary stays outside the
+// repository; only the offline export process reads its generated blocklist.
+type ModelFeatureBlocklist map[string]struct{}
+
+// ReadModelFeatureBlocklist reads one lowercase SHA-256 feature identifier per
+// line. Blank lines and comments are allowed so release tooling can annotate a
+// locally managed list without exposing its source vocabulary.
+func ReadModelFeatureBlocklist(r io.Reader) (ModelFeatureBlocklist, error) {
+	blocked := ModelFeatureBlocklist{}
+	scanner := bufio.NewScanner(r)
+	for line := 1; scanner.Scan(); line++ {
+		feature := strings.TrimSpace(scanner.Text())
+		if feature == "" || strings.HasPrefix(feature, "#") {
+			continue
+		}
+		if !validModelFeature(feature) {
+			return nil, fmt.Errorf("invalid model feature blocklist entry at line %d", line)
+		}
+		blocked[feature] = struct{}{}
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, fmt.Errorf("read model feature blocklist: %w", err)
+	}
+	if len(blocked) == 0 {
+		return nil, errors.New("model feature blocklist is empty")
+	}
+	return blocked, nil
 }
 
 // BootstrapDefaultModel imports the model shipped with the binary when the
@@ -207,10 +238,13 @@ func parseModelCount(value, name string, max int64) (int64, error) {
 
 // ExportGlobalModel writes the current deployment-wide counters as one portable
 // gzip package. It is an offline release helper; no raw corpus content is read.
-func (m *Manager) ExportGlobalModel(ctx context.Context, w io.Writer, version string) (ModelInfo, error) {
+func (m *Manager) ExportGlobalModel(ctx context.Context, w io.Writer, version string, blocked ModelFeatureBlocklist) (ModelInfo, error) {
 	version = strings.TrimSpace(version)
 	if version == "" || len(version) > 128 {
 		return ModelInfo{}, errors.New("model version must contain 1-128 characters")
+	}
+	if len(blocked) == 0 {
+		return ModelInfo{}, errors.New("model feature blocklist is required")
 	}
 	tx, err := m.Pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 	if err != nil {
@@ -227,6 +261,34 @@ func (m *Manager) ExportGlobalModel(ctx context.Context, w io.Writer, version st
 	if info.Hams == 0 || info.Spams == 0 || info.Words == 0 {
 		return ModelInfo{}, errors.New("shared junk model is empty")
 	}
+
+	// Validate the complete feature set before writing anything. Callers other
+	// than the CLI may not use a temporary file, so a rejected export must not
+	// leave a truncated gzip stream in their writer.
+	features, err := tx.Query(ctx, `SELECT word FROM junk_global_words`)
+	if err != nil {
+		return ModelInfo{}, err
+	}
+	for features.Next() {
+		var word string
+		if err := features.Scan(&word); err != nil {
+			features.Close()
+			return ModelInfo{}, err
+		}
+		if !validModelFeature(word) {
+			features.Close()
+			return ModelInfo{}, errors.New("shared junk model contains a non-hashed feature")
+		}
+		if _, exists := blocked[word]; exists {
+			features.Close()
+			return ModelInfo{}, fmt.Errorf("shared junk model contains blocked release feature %s", word)
+		}
+	}
+	if err := features.Err(); err != nil {
+		features.Close()
+		return ModelInfo{}, err
+	}
+	features.Close()
 
 	compressed := gzip.NewWriter(w)
 	csvWriter := csv.NewWriter(compressed)
@@ -245,9 +307,6 @@ func (m *Manager) ExportGlobalModel(ctx context.Context, w io.Writer, version st
 		var ham, spam int64
 		if err := rows.Scan(&word, &ham, &spam); err != nil {
 			return ModelInfo{}, err
-		}
-		if !validModelFeature(word) {
-			return ModelInfo{}, errors.New("shared junk model contains a non-hashed feature")
 		}
 		if err := csvWriter.Write([]string{word, strconv.FormatInt(ham, 10), strconv.FormatInt(spam, 10)}); err != nil {
 			return ModelInfo{}, err

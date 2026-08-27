@@ -11,3 +11,8 @@ cover.html
 docker-compose.yml
 Dockerfile
 .dockerignore
+
+# Keep local model candidates out of image builds. Only the reviewed default
+# package is part of the reproducible build context.
+/junkfilter/models/*.csv.gz
+!/junkfilter/models/shared-junk-v1.csv.gz

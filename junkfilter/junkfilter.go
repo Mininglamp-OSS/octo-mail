@@ -262,9 +262,9 @@ func (m *Manager) loadGlobal(ctx context.Context, words map[string]struct{}) (co
 		return corpus{}, err
 	}
 	result.hams, result.spams = float64(hams), float64(spams)
-	// The bundled model stores only hashed feature identifiers, not readable
-	// snippets from training email. Keep the original token as the in-memory key
-	// because probability() iterates the message's original token set.
+	// The bundled model stores deterministic feature identifiers rather than raw
+	// messages. Keep the original token as the in-memory key because probability()
+	// iterates the message's original token set.
 	wl := make([]string, 0, len(words))
 	originalByFeature := make(map[string]string, len(words))
 	for word := range words {

@@ -15,9 +15,10 @@
 .DS_Store
 /octo-mail
 
-# Private release input: aggregate shared-junk model generated offline. The
-# build embeds it when present, but the model is not published with source.
-/junkfilter/models/*.csv.gz
-
 # Local secrets
 /.env
+
+# Generated junk-model packages stay local unless explicitly selected for the
+# bundled default release.
+/junkfilter/models/*.csv.gz
+!/junkfilter/models/shared-junk-v1.csv.gz

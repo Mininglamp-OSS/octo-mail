@@ -23,7 +23,7 @@ import (
 //
 //	octo-mail junk train-global <ham|spam> <file-or-directory> [...]
 //	octo-mail junk evaluate-global <ham-file-or-directory> <spam-file-or-directory>
-//	octo-mail junk export-global <version> <output-file>
+//	octo-mail junk export-global <version> <output-file> <feature-blocklist>
 //
 // Directories are walked recursively and only .eml files are read. The content
 // digest is the stable sample id, so rerunning the same corpus is idempotent.
@@ -81,8 +81,20 @@ func cmdJunk(args []string) error {
 }
 
 func cmdJunkExportGlobal(args []string) error {
-	if len(args) != 3 || strings.TrimSpace(args[1]) == "" || strings.TrimSpace(args[2]) == "" {
-		return errors.New("usage: octo-mail junk export-global <version> <output-file>")
+	if len(args) != 4 || strings.TrimSpace(args[1]) == "" || strings.TrimSpace(args[2]) == "" || strings.TrimSpace(args[3]) == "" {
+		return errors.New("usage: octo-mail junk export-global <version> <output-file> <feature-blocklist>")
+	}
+	blocklistFile, err := os.Open(args[3])
+	if err != nil {
+		return fmt.Errorf("open model feature blocklist: %w", err)
+	}
+	blocked, readErr := junkfilter.ReadModelFeatureBlocklist(blocklistFile)
+	closeErr := blocklistFile.Close()
+	if readErr != nil {
+		return readErr
+	}
+	if closeErr != nil {
+		return fmt.Errorf("close model feature blocklist: %w", closeErr)
 	}
 	ctx := context.Background()
 	cfg := loadConfig()
@@ -104,13 +116,13 @@ func cmdJunkExportGlobal(args []string) error {
 		tmp.Close()
 		return err
 	}
-	info, exportErr := mgr.ExportGlobalModel(ctx, tmp, args[1])
-	closeErr := tmp.Close()
+	info, exportErr := mgr.ExportGlobalModel(ctx, tmp, args[1], blocked)
+	outputCloseErr := tmp.Close()
 	if exportErr != nil {
 		return fmt.Errorf("export model package: %w", exportErr)
 	}
-	if closeErr != nil {
-		return fmt.Errorf("close model package: %w", closeErr)
+	if outputCloseErr != nil {
+		return fmt.Errorf("close model package: %w", outputCloseErr)
 	}
 	if err := os.Rename(tmpPath, output); err != nil {
 		return fmt.Errorf("publish model package: %w", err)
