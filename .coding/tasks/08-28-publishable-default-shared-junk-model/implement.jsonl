@@ -1,0 +1,4 @@
+{"file":".coding/spec/backend/quality-guidelines.md","reason":"Required repository quality gates and runtime behavior boundaries."}
+{"file":".coding/spec/backend/error-handling.md","reason":"Preserve established error behavior while avoiding out-of-scope CLI changes."}
+{"file":".coding/tasks/08-24-shared-personalized-junk-filter/research/corpus.md","reason":"Existing corpus provenance, privacy, and release-boundary record."}
+{"file":".coding/tasks/08-24-shared-personalized-junk-filter/verification.md","reason":"Existing exact-model verification record that must be reconciled."}
