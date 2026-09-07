@@ -1,5 +1,5 @@
 // Package junkfilter is octo-mail's deployment-wide Bayesian spam classifier.
-// Operator-curated aggregate statistics provide the same reviewed baseline to
+// Deployment-wide aggregate statistics provide the same reviewed baseline to
 // every account. Runtime mailbox actions do not train account-local content
 // models. Shared statistics live in PostgreSQL so every stateless node observes
 // the same model. The message tokenizer is reused from the junk library; only
@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -49,11 +50,34 @@ const (
 	// two similar Chinese messages can match without adopting Rspamd's ~5x OSB
 	// token expansion for every language.
 	maxCJKFeatures = 2048
+	// Bound each source token independently as well. A single sender-controlled
+	// CJK run (including hidden HTML text) must not consume the whole message
+	// budget before the remaining body tokens are considered.
+	maxCJKFeaturesPerToken = 256
+	// Inspect a bounded prefix and suffix of unusually long source tokens. This
+	// is enough to fill the per-token feature budget while keeping tokenizer work
+	// bounded by configuration rather than by an attacker-controlled token size.
+	maxCJKScanRunesPerEdge = 1024
+	// When the number of source tokens alone exceeds the message budget, reserve
+	// capacity for both lexical ends before sampling the middle. This prevents a
+	// large run of low- or high-sorting short tokens from excluding the opposite
+	// end of the message's vocabulary.
+	maxCJKProtectedTokensPerEdge = 16
 	// DefaultSharedThreshold is deliberately conservative because one false
 	// positive affects every mailbox in the deployment. Operators may tune this
 	// after evaluating a frozen, representative holdout set.
 	DefaultSharedThreshold = 0.9999
 )
+
+var globalIdentityHeaderPrefixes = [...]string{
+	"From:",
+	"To:",
+	"Cc:",
+	"Bcc:",
+	"Reply-To:",
+	"Sender:",
+	"Return-Path:",
+}
 
 type wordCount struct {
 	ham  float64
@@ -86,6 +110,7 @@ type GlobalStats struct {
 type Manager struct {
 	Pool            *pgxpool.Pool
 	Params          junk.Params
+	SharedEnabled   bool    // whether deployment-wide Bayesian classification is active
 	SharedThreshold float64 // shared-only probability >= SharedThreshold is junk
 
 	log mlog.Log
@@ -96,6 +121,7 @@ func NewManager(pool *pgxpool.Pool, params junk.Params) *Manager {
 	return &Manager{
 		Pool:            pool,
 		Params:          params,
+		SharedEnabled:   true,
 		SharedThreshold: DefaultSharedThreshold,
 		log:             mlog.New("junkfilter", slog.Default()),
 	}
@@ -107,6 +133,15 @@ func NewManager(pool *pgxpool.Pool, params junk.Params) *Manager {
 // badContentType reports the junk-library signal that the message's Content-Type
 // is malformed — a strong spam indicator the caller treats as certain-spam.
 func (m *Manager) tokenize(raw []byte) (words map[string]struct{}, badContentType bool, err error) {
+	words, badContentType, err = m.tokenizeBase(raw)
+	if err != nil || badContentType {
+		return words, badContentType, err
+	}
+	addCJKFeatures(words)
+	return words, false, nil
+}
+
+func (m *Manager) tokenizeBase(raw []byte) (words map[string]struct{}, badContentType bool, err error) {
 	f := &junk.Filter{Params: m.Params}
 	part, perr := message.EnsurePart(m.log.Logger, false, bytes.NewReader(raw), int64(len(raw)))
 	if perr != nil && errors.Is(perr, message.ErrBadContentType) {
@@ -119,8 +154,26 @@ func (m *Manager) tokenize(raw []byte) (words map[string]struct{}, badContentTyp
 	if terr != nil {
 		return map[string]struct{}{}, false, nil
 	}
-	addCJKFeatures(w)
 	return w, false, nil
+}
+
+// tokenizeGlobal excludes sender and recipient identity headers from the
+// deployment-wide model. Subject and message-content features remain eligible.
+func (m *Manager) tokenizeGlobal(raw []byte) (words map[string]struct{}, badContentType bool, err error) {
+	words, badContentType, err = m.tokenizeBase(raw)
+	if err != nil || badContentType {
+		return words, badContentType, err
+	}
+	for word := range words {
+		for _, prefix := range globalIdentityHeaderPrefixes {
+			if strings.HasPrefix(word, prefix) {
+				delete(words, word)
+				break
+			}
+		}
+	}
+	addCJKFeatures(words)
+	return words, false, nil
 }
 
 // addCJKFeatures augments Mox's tokens with adjacent CJK rune pairs/triples.
@@ -132,44 +185,226 @@ func addCJKFeatures(words map[string]struct{}) {
 	for word := range words {
 		original = append(original, word)
 	}
-	// Map iteration order is randomized. Keep the capped feature set stable so
-	// training and later classification of the same message cannot select
-	// different CJK features merely because they ran at different times.
-	sort.Strings(original)
-	added := 0
-	for _, word := range original {
-		prefix, text := "", word
-		if i := strings.IndexByte(word, ':'); i > 0 {
-			prefix, text = word[:i+1], word[i+1:]
+	// Map iteration order is randomized. Keep the capped feature set stable and
+	// process message-content tokens before Subject tokens. A sender-controlled,
+	// folded Subject must not consume the shared budget before body signals.
+	sort.Slice(original, func(i, j int) bool {
+		iSubject := strings.HasPrefix(original[i], "Subject:")
+		jSubject := strings.HasPrefix(original[j], "Subject:")
+		if iSubject != jSubject {
+			return !iSubject
 		}
-		// Keep only the last three CJK runes. A maliciously long unbroken CJK
-		// token must not allocate a second rune slice proportional to its size.
-		run := make([]rune, 0, 3)
-		add := func(feature string) bool {
+		return original[i] < original[j]
+	})
+	firstSubject := len(original)
+	for i, word := range original {
+		if strings.HasPrefix(word, "Subject:") {
+			firstSubject = i
+			break
+		}
+	}
+	remaining := addCJKFeatureGroup(words, original[:firstSubject], maxCJKFeatures)
+	addCJKFeatureGroup(words, original[firstSubject:], remaining)
+}
+
+// addCJKFeatureGroup shares the remaining budget across all eligible source
+// tokens instead of allowing the first few tokens to consume it. The caller
+// passes message-content tokens before Subject tokens, preserving body priority.
+func addCJKFeatureGroup(words map[string]struct{}, source []string, budget int) int {
+	if budget <= 0 {
+		return 0
+	}
+	eligible := make([]string, 0, min(len(source), budget))
+	for _, word := range source {
+		if hasCJKNgram(word) {
+			eligible = append(eligible, word)
+		}
+	}
+	if len(eligible) > budget {
+		edgeCount := min(maxCJKProtectedTokensPerEdge, len(eligible)/2, budget/4)
+		if edgeCount > 0 {
+			protected := make([]string, 0, edgeCount*2)
+			protected = append(protected, eligible[:edgeCount]...)
+			protected = append(protected, eligible[len(eligible)-edgeCount:]...)
+			protectedBudget := min(budget/4, len(protected)*maxCJKFeaturesPerToken)
+			left := addCJKFeaturesFromSources(words, protected, protectedBudget)
+			budget -= protectedBudget - left
+			eligible = eligible[edgeCount : len(eligible)-edgeCount]
+		}
+		eligible = evenlySampleStrings(eligible, budget)
+	}
+	return addCJKFeaturesFromSources(words, eligible, budget)
+}
+
+func addCJKFeaturesFromSources(words map[string]struct{}, source []string, budget int) int {
+	eligible := source
+	remaining := len(eligible)
+	for _, word := range eligible {
+		if budget == 0 || remaining == 0 {
+			break
+		}
+		limit := budget / remaining
+		if limit < 1 {
+			limit = 1
+		}
+		if limit > maxCJKFeaturesPerToken {
+			limit = maxCJKFeaturesPerToken
+		}
+		for _, feature := range boundedCJKFeatures(word, limit, words) {
+			if budget == 0 {
+				break
+			}
 			if _, exists := words[feature]; exists {
-				return true
+				continue
 			}
 			words[feature] = struct{}{}
-			added++
-			return added < maxCJKFeatures
+			budget--
 		}
-		for _, r := range text {
+		remaining--
+	}
+	return budget
+}
+
+// evenlySampleStrings keeps a deterministic cross-section of a sorted source
+// set. When there are more eligible tokens than the global feature budget, this
+// prevents either lexical end from monopolizing the budget while bounding the
+// number of tokens that need feature expansion.
+func evenlySampleStrings(source []string, limit int) []string {
+	if limit <= 0 {
+		return nil
+	}
+	if len(source) <= limit {
+		return source
+	}
+	if limit == 1 {
+		return source[len(source)/2 : len(source)/2+1]
+	}
+	selected := make([]string, 0, limit)
+	for i := 0; i < limit; i++ {
+		index := i * (len(source) - 1) / (limit - 1)
+		selected = append(selected, source[index])
+	}
+	return selected
+}
+
+func hasCJKNgram(word string) bool {
+	if i := strings.IndexByte(word, ':'); i > 0 {
+		word = word[i+1:]
+	}
+	for _, segment := range boundedCJKScanSegments(word) {
+		consecutive := 0
+		for _, r := range segment {
+			if isCJK(r) {
+				consecutive++
+				if consecutive == 2 {
+					return true
+				}
+			} else {
+				consecutive = 0
+			}
+		}
+	}
+	return false
+}
+
+func boundedCJKScanSegments(text string) []string {
+	headEnd := 0
+	for i := 0; i < maxCJKScanRunesPerEdge && headEnd < len(text); i++ {
+		_, size := utf8.DecodeRuneInString(text[headEnd:])
+		headEnd += size
+	}
+	if headEnd == len(text) {
+		return []string{text}
+	}
+
+	tailStart := len(text)
+	for i := 0; i < maxCJKScanRunesPerEdge && tailStart > headEnd; i++ {
+		_, size := utf8.DecodeLastRuneInString(text[:tailStart])
+		tailStart -= size
+	}
+	if tailStart <= headEnd {
+		return []string{text}
+	}
+	return []string{text[:headEnd], text[tailStart:]}
+}
+
+func boundedCJKFeatures(word string, limit int, existing map[string]struct{}) []string {
+	if limit <= 0 {
+		return nil
+	}
+	prefix, text := "", word
+	if i := strings.IndexByte(word, ':'); i > 0 {
+		prefix, text = word[:i+1], word[i+1:]
+	}
+	// Keep only the last three CJK runes while scanning. A maliciously long
+	// unbroken token must not allocate a second rune slice proportional to its
+	// size. Retain features from both ends of an overlong token so prefix or
+	// hidden-HTML padding cannot discard all of the real text that follows.
+	run := make([]rune, 0, 3)
+	headLimit := (limit + 1) / 2
+	tailLimit := limit - headLimit
+	head := make([]string, 0, headLimit)
+	tail := make([]string, 0, tailLimit)
+	seen := make(map[string]struct{}, limit)
+	tailSet := make(map[string]struct{}, tailLimit)
+	tailNext := 0
+	collect := func(feature string) {
+		if _, exists := existing[feature]; exists {
+			return
+		}
+		if _, exists := seen[feature]; exists {
+			return
+		}
+		if len(head) < headLimit {
+			head = append(head, feature)
+			seen[feature] = struct{}{}
+			return
+		}
+		if _, exists := tailSet[feature]; exists {
+			return
+		}
+		if len(tail) < tailLimit {
+			tail = append(tail, feature)
+			tailSet[feature] = struct{}{}
+			seen[feature] = struct{}{}
+			return
+		}
+		if tailLimit == 0 {
+			return
+		}
+		old := tail[tailNext]
+		delete(tailSet, old)
+		delete(seen, old)
+		tail[tailNext] = feature
+		tailSet[feature] = struct{}{}
+		seen[feature] = struct{}{}
+		tailNext = (tailNext + 1) % tailLimit
+	}
+	for _, segment := range boundedCJKScanSegments(text) {
+		run = run[:0]
+		for _, r := range segment {
 			if !isCJK(r) {
 				run = run[:0]
 				continue
 			}
 			run = append(run, r)
-			if len(run) >= 2 && !add(prefix+"cjk:"+string(run[len(run)-2:])) {
-				return
+			if len(run) >= 2 {
+				collect(prefix + "cjk:" + string(run[len(run)-2:]))
 			}
 			if len(run) >= 3 {
-				if !add(prefix + "cjk:" + string(run[len(run)-3:])) {
-					return
-				}
+				collect(prefix + "cjk:" + string(run[len(run)-3:]))
 				run = run[len(run)-2:]
 			}
 		}
 	}
+	selected := head
+	if len(tail) == tailLimit && tailLimit > 0 {
+		selected = append(selected, tail[tailNext:]...)
+		selected = append(selected, tail[:tailNext]...)
+	} else {
+		selected = append(selected, tail...)
+	}
+	return selected
 }
 
 func isCJK(r rune) bool {
@@ -197,12 +432,21 @@ func (m *Manager) ClassifyDetailed(ctx context.Context, _ int64, raw []byte) (Cl
 // only chooses Inbox versus Junk; malformed Content-Type remains the existing
 // parser signal but does not gain reject authority.
 func (m *Manager) ClassifyGlobalDetailed(ctx context.Context, raw []byte) (Classification, error) {
-	words, badCT, err := m.tokenize(raw)
+	if !m.SharedEnabled {
+		return Classification{Probability: 0.5}, nil
+	}
+	words, badCT, err := m.tokenizeGlobal(raw)
 	if err != nil {
 		return Classification{}, err
 	}
 	if badCT {
 		return Classification{Probability: 1, Significant: true, Junk: true}, nil
+	}
+	// A malformed message can leave the best-effort parser with no usable
+	// features. Treat that as an explicit non-result instead of reporting a
+	// significant neutral classification. Delivery remains fail-open to Inbox.
+	if len(words) == 0 {
+		return Classification{Probability: 0.5}, nil
 	}
 	global, err := m.loadGlobal(ctx, words)
 	if err != nil {
@@ -246,7 +490,7 @@ func (m *Manager) GlobalStats(ctx context.Context) (GlobalStats, error) {
 	if err != nil {
 		return GlobalStats{}, err
 	}
-	stats.Active = stats.Hams >= globalMinClassLearns && stats.Spams >= globalMinClassLearns
+	stats.Active = m.SharedEnabled && stats.Hams >= globalMinClassLearns && stats.Spams >= globalMinClassLearns
 	return stats, nil
 }
 
@@ -262,9 +506,8 @@ func (m *Manager) loadGlobal(ctx context.Context, words map[string]struct{}) (co
 		return corpus{}, err
 	}
 	result.hams, result.spams = float64(hams), float64(spams)
-	// The bundled model stores only hashed feature identifiers, not readable
-	// snippets from training email. Keep the original token as the in-memory key
-	// because probability() iterates the message's original token set.
+	// Stored global features use deterministic hashes. Keep the original token as
+	// the in-memory key because probability() iterates the message token set.
 	wl := make([]string, 0, len(words))
 	originalByFeature := make(map[string]string, len(words))
 	for word := range words {
@@ -481,7 +724,7 @@ func (m *Manager) TrainGlobalSample(ctx context.Context, sampleID string, ham bo
 	if strings.TrimSpace(sampleID) == "" {
 		return false, errors.New("global junk training requires a sample id")
 	}
-	words, badCT, err := m.tokenize(raw)
+	words, badCT, err := m.tokenizeGlobal(raw)
 	if err != nil {
 		return false, err
 	}
